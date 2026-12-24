@@ -8,7 +8,7 @@
 #   2. Hardcoded credential literals
 #   3. Un-tagged TODO/FIXME/XXX markers
 #   4. Phase 1 invariants: no ambient claude spawn, no Agent SDK outside
-#      07-ai-grading/runtimes/anthropic-api.ts, no 'domain === "soc"' hardcode
+#      07-ai-grading/src/runtimes/anthropic-api.ts, no domain hardcode
 #
 # Checks deliberately NOT wired here (whole-tree, run in CI instead):
 #   - RLS policy lint  (tools/lint-rls-policies.ts)
@@ -87,17 +87,23 @@ if printf '%s' "$ADDED" | grep -qP '\b(TODO|FIXME|XXX)\b(?!\([a-z][a-z0-9-]*\))'
 fi
 
 # --- AssessIQ-specific: Phase 1 invariants ---
+# Files in the staged diff that ADD a line matching $1. Checked per file: an allowed
+# file in the same commit must not excuse a forbidden line in another file. File names
+# are read only from the diff header, so an added line that looks like one is content.
+files_adding() {
+  printf '%s\n' "$DIFF" | PAT="$1" awk '
+    /^diff --git / { h = 1 }
+    /^@@/ { h = 0 }
+    h && /^\+\+\+ / { f = substr($0, 5); sub(/^b\//, "", f); next }
+    /^\+/ && substr($0, 2) ~ ENVIRON["PAT"] { print f }' | sort -u
+}
 # 1. No ambient `claude` invocations outside the admin-grade handler.
-if printf '%s' "$ADDED" | grep -qE "spawn\\s*\\(\\s*[\"']claude[\"']" ; then
-  if ! printf '%s' "$DIFF" | grep -qE 'modules/07-ai-grading/(handlers|runtimes)/'; then
-    errors+=("phase1-invariant: spawn('claude', ...) added outside modules/07-ai-grading/{handlers,runtimes}/ — see CLAUDE.md § AssessIQ-specific hard rules #1")
-  fi
+if files_adding "spawn[[:space:]]*\\([[:space:]]*[\"']claude[\"']" | grep -qvE '^modules/07-ai-grading/src/(handlers|runtimes)/'; then
+  errors+=("phase1-invariant: a spawn of claude added outside modules/07-ai-grading/src/{handlers,runtimes}/ — see CLAUDE.md § AssessIQ-specific hard rules #1")
 fi
 # 2. Agent SDK import outside the gated runtime file.
-if printf '%s' "$ADDED" | grep -qE "@anthropic-ai/claude-agent-sdk"; then
-  if ! printf '%s' "$DIFF" | grep -qE 'modules/07-ai-grading/runtimes/anthropic-api\.ts'; then
-    errors+=("phase1-invariant: @anthropic-ai/claude-agent-sdk imported outside modules/07-ai-grading/runtimes/anthropic-api.ts — see CLAUDE.md § AssessIQ-specific hard rules #2")
-  fi
+if files_adding "@anthropic-ai/claude[-]agent-sdk" | grep -qvE '^modules/07-ai-grading/src/runtimes/anthropic-api\.ts$'; then
+  errors+=("phase1-invariant: Agent SDK imported outside modules/07-ai-grading/src/runtimes/anthropic-api.ts — see CLAUDE.md § AssessIQ-specific hard rules #2")
 fi
 # 3. Domain hardcode.
 if printf '%s' "$ADDED" | grep -qE "domain\\s*===?\\s*[\"']soc[\"']"; then
