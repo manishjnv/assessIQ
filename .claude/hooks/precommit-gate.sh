@@ -25,11 +25,42 @@ set -uo pipefail
 
 INPUT=$(cat)
 
-# Extract the bash command we're about to run.
+# Extract the bash command with a real JSON parser (jq, else node), as in
+# push-adversarial-gate.sh. A sed parser stops at the first escaped quote, so
+# `GIT_COMMITTER_NAME="..." git commit` skipped the gate.
+CMD=""
 if command -v jq >/dev/null 2>&1; then
-  CMD=$(printf '%s' "$INPUT" | jq -r '.tool_input.command // empty')
-else
-  CMD=$(printf '%s' "$INPUT" | sed -n 's/.*"command"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  CMD=$(printf '%s' "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null)
+elif command -v node >/dev/null 2>&1; then
+  CMD=$(printf '%s' "$INPUT" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).tool_input.command||""))}catch(e){}})' 2>/dev/null)
+fi
+# Fail closed: no parser or a parse failure gates on the raw payload,
+# without the JSON quotes, so that the command does not look like quoted text.
+[ -n "$CMD" ] || CMD="${INPUT//\"/ }"
+
+# This hook runs BEFORE the command. Files staged by the same command are not in the
+# index yet, so the checks below would see nothing. Block `git add` with `git commit`,
+# and `git commit -a/-am/--all`. Heredoc bodies, quoted text and comments are removed
+# first, so a commit message may hold these words. \x27 is a single quote.
+# ponytail: not a shell parser; `bash -c "git add x && git commit"` is not seen.
+stages_and_commits() {
+  printf '%s' "$1" | LC_ALL=C perl -0777 -e '
+    $_ = <STDIN>;
+    s/\\\r?\n/ /g;
+    s/(?<!<)<<-?[ \t]*(["\x27]?)(\w+)\1([^\n]*)\n(?:.*?\n)?[ \t]*\2[ \t\r]*(?=\n|\)|$)/ H $3\n/gs;
+    s/\\.|\x27[^\x27]*\x27|"[^"\\]*(?:\\.[^"\\]*)*"|((?:^|(?<=[\s;&|()]))#[^\n]*)/defined $1 ? "" : "Q"/gsme;
+    my $git = qr/(?<![\w-])git(?:\.exe)?(?:[ \t]+(?:-[Cc][ \t]+\S+|-\S+))*[ \t]+/;
+    my $commit = qr/${git}commit(?![\w-])/;
+    exit 1 unless /$commit/;
+    exit 0 if /${git}add(?![\w-])/;
+    # Short flags before "a" must take no value: -am is --all, -ma is the message "a".
+    exit 0 if /$commit[^;&|\n]*?[ \t](?:-[pnseiovqz]*a|--all(?![\w-]))/;
+    exit 1;'
+  [ $? -ne 1 ]   # any other exit code (no perl, an error) counts as yes: fail closed
+}
+if [[ $CMD == *git* && $CMD == *commit* ]] && stages_and_commits "$CMD"; then
+  echo "Pre-commit gate blocked the command: it stages and commits in one step, so the gate cannot check the staged files. Stage first, then commit in a second command." >&2
+  exit 2
 fi
 
 # Only gate `git commit`. Everything else passes.
@@ -38,19 +69,26 @@ case "$CMD" in
   *) exit 0 ;;
 esac
 
-# Skip metadata-only amends (no content change — e.g. the noreply-email amend pattern).
-case "$CMD" in
-  *"--amend"*"--no-edit"*|*"--no-edit"*"--amend"*) exit 0 ;;
-esac
-
-# Pull the staged diff. Empty diff = nothing to gate.
+# Pull the staged diff. Empty diff = nothing to gate. This also lets a metadata-only
+# amend through (e.g. the noreply-email amend pattern).
 DIFF=$(git diff --cached --no-color 2>/dev/null || true)
 if [ -z "$DIFF" ]; then
   exit 0
 fi
 
 # Only scrutinize ADDED lines (strip context + the '+++ b/file' header lines).
-ADDED=$(printf '%s\n' "$DIFF" | grep -E '^\+' | grep -vE '^\+\+\+' || true)
+ADDED=$(printf '%s\n' "$DIFF" | LC_ALL=C grep -aE '^\+' | LC_ALL=C grep -avE '^\+\+\+' || true)
+
+# True when an added line matches. No pipe: with pipefail, `printf | grep -q` reports
+# "no match" on a large diff, because grep stops early and printf gets SIGPIPE.
+# grep -P needs a UTF-8 locale; -E needs C, else [^x] does not match an invalid byte.
+# A grep error (exit 2) counts as a match: fail closed.
+added_has() {
+  local loc=C
+  [ "$1" = -P ] && loc=C.UTF-8
+  LC_ALL=$loc grep -qa "$@" <<<"$ADDED"
+  [ $? -ne 1 ]
+}
 
 errors=()
 
@@ -68,13 +106,13 @@ patterns=(
   'xox[bp]-[A-Za-z0-9-]{20,}'
 )
 for pat in "${patterns[@]}"; do
-  if printf '%s' "$ADDED" | grep -qE "$pat"; then
+  if added_has -E -e "$pat"; then
     errors+=("secrets-scan: pattern /$pat/ matched")
   fi
 done
 
 # --- Hardcoded credential literals (NOT URLs/CSS — only quoted assignments) ---
-if printf '%s' "$ADDED" | grep -qE '(password|secret|token|api_key)[[:space:]]*=[[:space:]]*["'"'"'][^"'"'"']{8,}["'"'"']'; then
+if added_has -E '(password|secret|token|api_key)[[:space:]]*=[[:space:]]*["'"'"'][^"'"'"']{8,}["'"'"']'; then
   errors+=("secrets-scan: hardcoded credential literal in staged diff")
 fi
 
@@ -82,7 +120,8 @@ fi
 # Rejects un-tagged markers. Allows tagged form like TODO(audit), TODO(phase-1)
 # to encode stable cross-phase references that survive merges. Tag must be
 # lowercase letters/digits/hyphens. CI workflow uses the same regex.
-if printf '%s' "$ADDED" | grep -qP '\b(TODO|FIXME|XXX)\b(?!\([a-z][a-z0-9-]*\))'; then
+# The words are split so that this line does not match itself.
+if added_has -P '\b(TOD[O]|FIXM[E]|XX[X])\b(?!\([a-z][a-z0-9-]*\))'; then
   errors+=("todo-marker: un-tagged TODO/FIXME/XXX added — resolve, or re-tag as TODO(<lowercase-tag>) for stable cross-phase markers")
 fi
 
@@ -106,7 +145,7 @@ if files_adding "@anthropic-ai/claude[-]agent-sdk" | grep -qvE '^modules/07-ai-g
   errors+=("phase1-invariant: Agent SDK imported outside modules/07-ai-grading/src/runtimes/anthropic-api.ts — see CLAUDE.md § AssessIQ-specific hard rules #2")
 fi
 # 3. Domain hardcode.
-if printf '%s' "$ADDED" | grep -qE "domain\\s*===?\\s*[\"']soc[\"']"; then
+if added_has -E "domain\\s*===?\\s*[\"']soc[\"']"; then
   errors+=("multitenancy-guard: 'domain === \"soc\"' hardcode — domain lives in question packs, not code (CLAUDE.md hard rule #4)")
 fi
 
