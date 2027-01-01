@@ -32,15 +32,15 @@
     "@assessiq/embed-sdk": "workspace:*",
     "@assessiq/certification": "workspace:*",
     "@assessiq/billing": "workspace:*",
-    "fastify": "^5.12.7",
-    "@fastify/cookie": "^11.1.5",
+    "fastify": "^5.12.10",
+    "@fastify/cookie": "^11.1.6",
     "@fastify/multipart": "^9.0.0",
     "bullmq": "^5.34.0",
     "ioredis": "^5.4.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "^5.6.0",
     "vitest": "^4.1.12"
   }
